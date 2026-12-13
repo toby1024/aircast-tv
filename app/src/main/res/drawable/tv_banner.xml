@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path
+        android:fillColor="#0D1117"
+        android:pathData="M0,0h320v180h-320z" />
+    <path
+        android:fillColor="#161B22"
+        android:pathData="M12,12h296v156h-296z"
+        android:strokeColor="#30363D"
+        android:strokeWidth="2" />
+    <!-- Outer screen frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M116,44h88c4.4,0 8,3.6 8,8v48c0,4.4 -3.6,8 -8,8h-88c-4.4,0 -8,-3.6 -8,-8v-48c0,-4.4 3.6,-8 8,-8z"
+        android:strokeColor="#58A6FF"
+        android:strokeWidth="5" />
+    <!-- AirPlay cast triangle -->
+    <path
+        android:fillColor="#58A6FF"
+        android:pathData="M160,84 L182,118 L138,118 Z" />
+    <!-- Accent bar -->
+    <path
+        android:fillColor="#58A6FF"
+        android:pathData="M110,140h100v6h-100z" />
+</vector>
