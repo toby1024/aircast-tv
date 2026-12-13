@@ -4,7 +4,12 @@ project(aircast C CXX)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
-find_package(openssl REQUIRED CONFIG)
+set(OPENSSL_PREBUILT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/openssl")
+add_library(openssl_crypto STATIC IMPORTED)
+set_target_properties(openssl_crypto PROPERTIES
+    IMPORTED_LOCATION "${OPENSSL_PREBUILT_DIR}/${ANDROID_ABI}/lib/libcrypto.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${OPENSSL_PREBUILT_DIR}/include"
+)
 
 set(LIBPLIST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libplist")
 set(UXPLAY_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/uxplay/lib")
@@ -74,7 +79,7 @@ file(GLOB FAIRPLAY_V2_SRCS "${UXPLAY_LIB_DIR}/fairplay_v2/*.c")
 add_library(fairplay_v2 STATIC ${FAIRPLAY_V2_SRCS})
 target_include_directories(fairplay_v2 PUBLIC "${UXPLAY_LIB_DIR}/fairplay_v2")
 target_compile_definitions(fairplay_v2 PRIVATE OPENSSL_API_COMPAT=0x10101000L)
-target_link_libraries(fairplay_v2 PRIVATE openssl::crypto)
+target_link_libraries(fairplay_v2 PRIVATE openssl_crypto)
 target_compile_options(fairplay_v2 PRIVATE -O2 -fPIC)
 
 file(GLOB MDNSD_SRCS "${UXPLAY_LIB_DIR}/mdnsd/*.c")
@@ -127,7 +132,7 @@ target_link_libraries(airplay
         dnssd
         llhttp
         plist
-        openssl::crypto
+        openssl_crypto
 )
 
 # ---------------------------------------------------------------------------
@@ -144,6 +149,8 @@ target_include_directories(aircast PRIVATE
     "${UXPLAY_LIB_DIR}"
     "${UXPLAY_LIB_DIR}/mdnsd"
 )
+
+target_link_options(aircast PRIVATE "-Wl,-z,max-page-size=16384")
 
 target_link_libraries(aircast PRIVATE
     airplay

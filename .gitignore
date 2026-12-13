@@ -9,3 +9,8 @@ local.properties
 captures/
 .externalNativeBuild/
 *.keystore
+*.jks
+keystore/
+keystore.properties
+play-assets/
+app/src/main/cpp/prebuilt/
