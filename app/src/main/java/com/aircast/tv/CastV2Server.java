@@ -11,30 +11,24 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
-import java.security.PrivateKey;
 import java.security.Signature;
 import java.util.Collections;
-import java.util.Enumeration;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLSocket;
 
 /**
- * Lightweight pure-Java Google Cast (CastV2) receiver server.
+ * CastV2 media receiver for senders that accept a local self-signed identity.
+ * Pixel system mirroring requires a trusted Google Cast device and a mirroring transport.
  * Advertises _googlecast._tcp via Android NsdManager, speaks TLS + CastMessage protobuf,
  * and drives playback of Default Media Receiver (CC1AD845) URLs on MainActivity's MediaPlayer.
  */
@@ -61,15 +55,13 @@ public final class CastV2Server {
     private final Context appContext;
     private final CastListener listener;
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final Set<SSLSocket> activeClients = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<Socket> activeClients = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
-    private SSLServerSocket serverSocket;
+    private ServerSocket serverSocket;
     private Thread acceptThread;
     private NsdManager nsdManager;
     private NsdManager.RegistrationListener nsdRegListener;
 
-    private PrivateKey privateKey;
-    private byte[] certDerBytes;
     private int boundPort = -1;
     private String receiverName = "AirCast TV";
     private String deviceUuid;
@@ -93,14 +85,13 @@ public final class CastV2Server {
         return boundPort;
     }
 
-    public int start(String name, String macHex, File p12File, File derFile, String password) {
+    public int start(String name, String macHex, CastTls tls) {
         stop();
         this.receiverName = (name != null && !name.trim().isEmpty()) ? name.trim() : "AirCast TV";
         this.deviceUuid = buildDeviceUuid(macHex);
 
         try {
-            SSLContext sslCtx = loadSslContext(p12File, derFile, password);
-            SSLServerSocket ss = bindPort(sslCtx, 8009, 8019);
+            ServerSocket ss = bindPort(8009, 8019);
             if (ss == null) {
                 Log.e(TAG, "Unable to bind any CastV2 port in 8009..8019");
                 return -1;
@@ -111,7 +102,7 @@ public final class CastV2Server {
 
             registerMdns(this.receiverName, macHex, this.boundPort);
 
-            acceptThread = new Thread(this::acceptLoop, "CastV2-Accept");
+            acceptThread = new Thread(() -> acceptLoop(ss, tls), "CastV2-Accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
             Log.i(TAG, "CastV2 receiver started on TLS port " + this.boundPort);
@@ -134,7 +125,7 @@ public final class CastV2Server {
             }
             serverSocket = null;
         }
-        for (SSLSocket s : activeClients) {
+        for (Socket s : activeClients) {
             try {
                 s.close();
             } catch (IOException ignored) {
@@ -163,33 +154,12 @@ public final class CastV2Server {
         }
     }
 
-    private SSLContext loadSslContext(File p12File, File derFile, String password) throws Exception {
-        char[] passChars = password.toCharArray();
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (FileInputStream fis = new FileInputStream(p12File)) {
-            ks.load(fis, passChars);
-        }
-        Enumeration<String> aliases = ks.aliases();
-        if (aliases.hasMoreElements()) {
-            String alias = aliases.nextElement();
-            this.privateKey = (PrivateKey) ks.getKey(alias, passChars);
-        }
-        this.certDerBytes = readAllBytes(derFile);
-
-        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(ks, passChars);
-        SSLContext ctx = SSLContext.getInstance("TLS");
-        ctx.init(kmf.getKeyManagers(), null, null);
-        return ctx;
-    }
-
-    private static SSLServerSocket bindPort(SSLContext ctx, int minPort, int maxPort) {
+    private static ServerSocket bindPort(int minPort, int maxPort) {
         for (int port = minPort; port <= maxPort; port++) {
             try {
-                SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
+                ServerSocket ss = new ServerSocket();
                 ss.setReuseAddress(true);
                 ss.bind(new InetSocketAddress(port));
-                ss.setNeedClientAuth(false);
                 return ss;
             } catch (IOException ignored) {
             }
@@ -217,7 +187,8 @@ public final class CastV2Server {
             info.setAttribute("ve", "05");
             info.setAttribute("md", "AirCast TV");
             info.setAttribute("ic", "/setup/icon.png");
-            info.setAttribute("fn", friendlyName);
+            // Keep the stable device ID, but distinguish this route from a TV's native receiver.
+            info.setAttribute("fn", appContext.getString(R.string.cast_video_name, friendlyName));
             info.setAttribute("ca", "5");
             info.setAttribute("st", "0");
             info.setAttribute("bs", macHex != null ? macHex : "FA8FCA000001");
@@ -259,14 +230,14 @@ public final class CastV2Server {
         }
     }
 
-    private void acceptLoop() {
-        while (running.get() && serverSocket != null && !serverSocket.isClosed()) {
+    private void acceptLoop(ServerSocket server, CastTls tls) {
+        while (running.get() && !server.isClosed()) {
             try {
-                final SSLSocket client = (SSLSocket) serverSocket.accept();
+                final Socket client = server.accept();
                 client.setTcpNoDelay(true);
                 client.setSoTimeout(30000);
                 activeClients.add(client);
-                Thread t = new Thread(() -> handleClient(client), "CastV2-Client");
+                Thread t = new Thread(() -> handleClient(client, tls), "CastV2-Client");
                 t.setDaemon(true);
                 t.start();
             } catch (IOException e) {
@@ -277,50 +248,55 @@ public final class CastV2Server {
         }
     }
 
-    private void handleClient(SSLSocket socket) {
-        try {
-            socket.startHandshake();
-            DataInputStream in = new DataInputStream(socket.getInputStream());
-            OutputStream out = socket.getOutputStream();
-
-            while (running.get() && !socket.isClosed()) {
-                int len;
-                try {
-                    len = in.readInt();
-                } catch (IOException e) {
-                    break;
-                }
-                if (len <= 0 || len > 1024 * 1024) {
-                    break;
-                }
-                byte[] buf = new byte[len];
-                in.readFully(buf);
-
-                CastMessage msg = CastMessage.parse(buf);
-                if (msg == null || msg.namespace == null) {
-                    continue;
-                }
-                processMessage(msg, out);
+    private void handleClient(Socket client, CastTls tls) {
+        try (Socket ignored = client) {
+            CastTls.Identity identity = tls.identity();
+            try (SSLSocket socket = identity.wrap(client)) {
+                socket.startHandshake();
+                Log.d(TAG, "Cast TLS handshake completed");
+                readMessages(socket, identity);
             }
         } catch (Exception e) {
             if (running.get()) {
                 Log.d(TAG, "CastV2 client closed: " + e.getMessage());
             }
         } finally {
-            activeClients.remove(socket);
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-            }
+            activeClients.remove(client);
         }
     }
 
-    private void processMessage(CastMessage msg, OutputStream out) throws Exception {
+    private void readMessages(SSLSocket socket, CastTls.Identity identity) throws Exception {
+        DataInputStream in = new DataInputStream(socket.getInputStream());
+        OutputStream out = socket.getOutputStream();
+
+        while (running.get() && !socket.isClosed()) {
+            int len;
+            try {
+                len = in.readInt();
+            } catch (IOException e) {
+                break;
+            }
+            if (len <= 0 || len > 1024 * 1024) {
+                break;
+            }
+            byte[] buf = new byte[len];
+            in.readFully(buf);
+
+            CastMessage msg = CastMessage.parse(buf);
+            if (msg == null || msg.namespace == null) {
+                continue;
+            }
+            processMessage(msg, out, identity);
+        }
+    }
+
+    private void processMessage(CastMessage msg, OutputStream out, CastTls.Identity identity) throws Exception {
         String ns = msg.namespace;
         if (NS_DEVICEAUTH.equals(ns)) {
             byte[] challengeNonce = extractSenderNonce(msg.payloadBinary);
-            byte[] authResp = buildDeviceAuthResponse(challengeNonce);
+            byte[] authResp = buildDeviceAuthResponse(challengeNonce, identity);
             sendBinary(out, msg.destinationId, msg.sourceId, NS_DEVICEAUTH, authResp);
+            Log.d(TAG, "Sent Cast DeviceAuth response");
             return;
         }
 
@@ -559,14 +535,14 @@ public final class CastV2Server {
         }
     }
 
-    private byte[] buildDeviceAuthResponse(byte[] senderNonce) throws Exception {
+    private byte[] buildDeviceAuthResponse(byte[] senderNonce, CastTls.Identity identity) throws Exception {
         byte[] nonce = senderNonce != null ? senderNonce : new byte[0];
         ByteArrayOutputStream toSign = new ByteArrayOutputStream();
         toSign.write(nonce);
-        toSign.write(certDerBytes);
+        toSign.write(identity.der);
 
         Signature sig = Signature.getInstance("SHA256withRSA");
-        sig.initSign(privateKey);
+        sig.initSign(identity.privateKey);
         sig.update(toSign.toByteArray());
         byte[] sigBytes = sig.sign();
 
@@ -575,15 +551,15 @@ public final class CastV2Server {
         // field 2: client_auth_certificate (bytes)
         // field 4: signature_algorithm = 1 (RSASSA_PKCS1v15)
         // field 5: sender_nonce (bytes)
-        // field 6: hash_algorithm = 2 (SHA256)
+        // field 6: hash_algorithm = 1 (SHA256)
         ByteArrayOutputStream ar = new ByteArrayOutputStream();
         writeBytesField(ar, 1, sigBytes);
-        writeBytesField(ar, 2, certDerBytes);
+        writeBytesField(ar, 2, identity.der);
         writeVarintField(ar, 4, 1);
         if (nonce.length > 0) {
             writeBytesField(ar, 5, nonce);
         }
-        writeVarintField(ar, 6, 2);
+        writeVarintField(ar, 6, 1);
 
         // DeviceAuthMessage: field 2 = response
         ByteArrayOutputStream dam = new ByteArrayOutputStream();
@@ -635,18 +611,6 @@ public final class CastV2Server {
         String seed = (macHex != null && !macHex.isEmpty()) ? macHex : "AIRCASTTV001";
         return UUID.nameUUIDFromBytes(("aircast-castv2-" + seed).getBytes(StandardCharsets.UTF_8))
                 .toString().replace("-", "");
-    }
-
-    private static byte[] readAllBytes(File file) throws IOException {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        try (InputStream is = new FileInputStream(file)) {
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = is.read(buf)) > 0) {
-                bos.write(buf, 0, n);
-            }
-        }
-        return bos.toByteArray();
     }
 
     // -------------------------------------------------------------------------

@@ -652,21 +652,19 @@ Java_com_aircast_tv_AirCastNative_nativeHandleVideoEos(JNIEnv *env, jclass clazz
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
+Java_com_aircast_tv_AirCastNative_generateCastCert(
         JNIEnv *env,
         jclass clazz,
         jstring p12Path,
-        jstring derPath,
         jstring commonName,
         jstring ipAddr,
         jstring password) {
     (void) clazz;
-    if (!p12Path || !derPath || !commonName || !password) {
+    if (!p12Path || !commonName || !password) {
         return JNI_FALSE;
     }
 
     const char *cP12 = env->GetStringUTFChars(p12Path, nullptr);
-    const char *cDer = env->GetStringUTFChars(derPath, nullptr);
     const char *cCn = env->GetStringUTFChars(commonName, nullptr);
     const char *cIp = ipAddr ? env->GetStringUTFChars(ipAddr, nullptr) : nullptr;
     const char *cPass = env->GetStringUTFChars(password, nullptr);
@@ -691,8 +689,9 @@ Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
         if (!x509) break;
         X509_set_version(x509, 2); // v3
         ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
-        X509_gmtime_adj(X509_getm_notBefore(x509), -86400L);
-        X509_gmtime_adj(X509_getm_notAfter(x509), 3650L * 86400L);
+        // Cast senders reject long-lived TLS leaves. Allow an hour of clock skew.
+        if (!X509_gmtime_adj(X509_getm_notBefore(x509), -3600L) ||
+            !X509_gmtime_adj(X509_getm_notAfter(x509), 2L * 86400L)) break;
         X509_set_pubkey(x509, pkey);
 
         X509_NAME *name = X509_get_subject_name(x509);
@@ -725,12 +724,6 @@ Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
 
         if (!X509_sign(x509, pkey, EVP_sha256())) break;
 
-        FILE *fDer = std::fopen(cDer, "wb");
-        if (!fDer) break;
-        int derOk = i2d_X509_fp(fDer, x509);
-        std::fclose(fDer);
-        if (!derOk) break;
-
         p12 = PKCS12_create(const_cast<char *>(cPass), const_cast<char *>("aircast"),
                 pkey, x509, nullptr, 0, 0, 0, 0, 0);
         if (!p12) break;
@@ -738,8 +731,7 @@ Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
         FILE *fP12 = std::fopen(cP12, "wb");
         if (!fP12) break;
         int p12Ok = i2d_PKCS12_fp(fP12, p12);
-        std::fclose(fP12);
-        if (!p12Ok) break;
+        if (std::fclose(fP12) != 0 || !p12Ok) break;
 
         ok = true;
         LOGI("Generated self-signed Cast/WebCast TLS cert for %s (%s)", cCn, san.c_str());
@@ -752,7 +744,6 @@ Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
     if (bne) BN_free(bne);
 
     env->ReleaseStringUTFChars(p12Path, cP12);
-    env->ReleaseStringUTFChars(derPath, cDer);
     env->ReleaseStringUTFChars(commonName, cCn);
     if (ipAddr && cIp) env->ReleaseStringUTFChars(ipAddr, cIp);
     env->ReleaseStringUTFChars(password, cPass);

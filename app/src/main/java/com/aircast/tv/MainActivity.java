@@ -11,6 +11,7 @@ import android.graphics.Rect;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.Surface;
@@ -24,8 +25,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
-import java.io.FileOutputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 public final class MainActivity extends Activity implements
@@ -42,8 +41,6 @@ public final class MainActivity extends Activity implements
     private static final int VIDEO_SOURCE_AIRPLAY = 1;
     private static final int VIDEO_SOURCE_CAST = 2;
     private static final int VIDEO_SOURCE_WEB = 3;
-
-    private static final String CERT_PASS = "aircasttv";
 
     private FrameLayout rootContainer;
     private SurfaceView mirrorSurface;
@@ -140,12 +137,12 @@ public final class MainActivity extends Activity implements
         final String macHex = formatMacHex(macBytes);
         final NetworkHelper.Ipv4Info ipInfo = NetworkHelper.getActiveLanIpv4();
         currentName = name;
-        currentIp = ipInfo.dotted;
+        final String ip = ipInfo.dotted;
+        currentIp = ip;
 
         tvReceiverName.setText(name);
         tvStatus.setText(R.string.status_starting);
         tvNetworkInfo.setText("IP: " + currentIp);
-        updateStandbyGuide();
 
         networkHelper.acquireMulticastLock(this);
 
@@ -164,32 +161,21 @@ public final class MainActivity extends Activity implements
             tvStatus.setText(getString(R.string.status_error, port));
         }
         updateStandbyNetworkInfo();
+        updateStandbyGuide();
 
         // Start CastV2 + WebCast on a background thread so RSA cert gen never blocks UI
         Thread t = new Thread(() -> {
-            File p12File = new File(getFilesDir(), "cast_cert.p12");
-            File derFile = new File(getFilesDir(), "cast_cert.der");
-            File ipStamp = new File(getFilesDir(), "cast_cert_ip.txt");
-
-            boolean needGen = !p12File.exists() || !derFile.exists() || !ipMatches(ipStamp, currentIp);
-            if (needGen) {
-                boolean ok = AirCastNative.ensureCastCert(
-                        p12File.getAbsolutePath(),
-                        derFile.getAbsolutePath(),
-                        name,
-                        currentIp,
-                        CERT_PASS);
-                if (ok) {
-                    writeTextFile(ipStamp, currentIp);
-                }
+            CastTls tls = null;
+            try {
+                tls = new CastTls(getFilesDir(), name, ip);
+            } catch (Exception e) {
+                Log.e("AirCast", "Cast TLS unavailable, starting HTTP only", e);
             }
             if (gen != startGeneration) {
                 return;
             }
-            int cPort = (p12File.exists() && derFile.exists())
-                    ? castV2Server.start(name, macHex, p12File, derFile, CERT_PASS)
-                    : -1;
-            webCastServer.start(name, currentIp, p12File.exists() ? p12File : null, CERT_PASS);
+            int cPort = tls != null ? castV2Server.start(name, macHex, tls) : -1;
+            webCastServer.start(name, ip, tls);
             if (gen != startGeneration) {
                 castV2Server.stop();
                 webCastServer.stop();
@@ -225,6 +211,7 @@ public final class MainActivity extends Activity implements
         setKeepScreenOn(false);
         isMirroring = false;
         isWebMirroring = false;
+        boundPort = -1;
         castPort = -1;
         webHttpPort = -1;
         webHttpsPort = -1;
@@ -249,13 +236,22 @@ public final class MainActivity extends Activity implements
     }
 
     private void updateStandbyGuide() {
-        String httpsUrl = webHttpsPort > 0
-                ? ("https://" + currentIp + ":" + webHttpsPort)
-                : ("https://" + currentIp + ":8443");
-        String httpUrl = webHttpPort > 0
-                ? ("http://" + currentIp + ":" + webHttpPort)
-                : ("http://" + currentIp + ":8088");
-        tvGuide.setText(getString(R.string.guide_multi, currentName, httpsUrl, httpUrl));
+        StringBuilder guide = new StringBuilder();
+        if (boundPort > 0) {
+            guide.append(getString(R.string.guide_airplay, currentName)).append("\n\n");
+        }
+        if (castPort > 0) {
+            String videoName = getString(R.string.cast_video_name, currentName);
+            guide.append(getString(R.string.guide_cast, videoName)).append("\n\n");
+        }
+        if (webHttpsPort > 0) {
+            guide.append(getString(R.string.guide_desktop, "https://" + currentIp + ":" + webHttpsPort))
+                    .append('\n');
+        }
+        if (webHttpPort > 0) {
+            guide.append(getString(R.string.guide_web, "http://" + currentIp + ":" + webHttpPort));
+        }
+        tvGuide.setText(guide.toString().trim());
     }
 
     @Override
@@ -845,27 +841,6 @@ public final class MainActivity extends Activity implements
             sb.append(String.format(Locale.ROOT, "%02X", b & 0xFF));
         }
         return sb.toString();
-    }
-
-    private static boolean ipMatches(File stampFile, String expectedIp) {
-        if (!stampFile.exists()) {
-            return false;
-        }
-        try (java.io.FileInputStream fis = new java.io.FileInputStream(stampFile)) {
-            byte[] buf = new byte[64];
-            int n = fis.read(buf);
-            if (n <= 0) return false;
-            return expectedIp.equals(new String(buf, 0, n, StandardCharsets.UTF_8).trim());
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static void writeTextFile(File file, String text) {
-        try (FileOutputStream fos = new FileOutputStream(file)) {
-            fos.write(text.getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
     }
 
     private final class VideoSurfaceCallback implements SurfaceHolder.Callback {

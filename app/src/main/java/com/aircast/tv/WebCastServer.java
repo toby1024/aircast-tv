@@ -8,8 +8,6 @@ import org.json.JSONObject;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
-import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -17,7 +15,6 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,11 +23,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.SSLServerSocket;
-import javax.net.ssl.SSLSocket;
 
 /**
  * Ultra-lightweight pure-Java HTTP/HTTPS + RFC 6455 WebSocket server for Chrome/Edge/Android
@@ -58,7 +50,7 @@ public final class WebCastServer {
     private final Set<Socket> activeSockets = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private ServerSocket httpServer;
-    private SSLServerSocket httpsServer;
+    private ServerSocket httpsServer;
     private Thread httpThread;
     private Thread httpsThread;
 
@@ -79,7 +71,7 @@ public final class WebCastServer {
         return httpsPort;
     }
 
-    public boolean start(String name, String ip, File p12File, String password) {
+    public boolean start(String name, String ip, CastTls tls) {
         stop();
         this.receiverName = (name != null && !name.trim().isEmpty()) ? name.trim() : "AirCast TV";
         this.lanIp = (ip != null && !ip.isEmpty()) ? ip : "0.0.0.0";
@@ -89,15 +81,10 @@ public final class WebCastServer {
             httpPort = httpServer.getLocalPort();
         }
 
-        if (p12File != null && p12File.exists()) {
-            try {
-                SSLContext sslCtx = loadSslContext(p12File, password);
-                httpsServer = bindHttpsPort(sslCtx, 8443, 8450);
-                if (httpsServer != null) {
-                    httpsPort = httpsServer.getLocalPort();
-                }
-            } catch (Exception e) {
-                Log.w(TAG, "HTTPS WebCast init failed, HTTP-only mode", e);
+        if (tls != null) {
+            httpsServer = bindHttpPort(8443, 8450);
+            if (httpsServer != null) {
+                httpsPort = httpsServer.getLocalPort();
             }
         }
 
@@ -107,12 +94,12 @@ public final class WebCastServer {
 
         running.set(true);
         if (httpServer != null) {
-            httpThread = new Thread(() -> acceptLoop(httpServer, false), "WebCast-HTTP");
+            httpThread = new Thread(() -> acceptLoop(httpServer, null), "WebCast-HTTP");
             httpThread.setDaemon(true);
             httpThread.start();
         }
         if (httpsServer != null) {
-            httpsThread = new Thread(() -> acceptLoop(httpsServer, true), "WebCast-HTTPS");
+            httpsThread = new Thread(() -> acceptLoop(httpsServer, tls), "WebCast-HTTPS");
             httpsThread.setDaemon(true);
             httpsThread.start();
         }
@@ -149,19 +136,6 @@ public final class WebCastServer {
         activeSockets.clear();
     }
 
-    private SSLContext loadSslContext(File p12File, String password) throws Exception {
-        char[] pass = password.toCharArray();
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (FileInputStream fis = new FileInputStream(p12File)) {
-            ks.load(fis, pass);
-        }
-        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(ks, pass);
-        SSLContext ctx = SSLContext.getInstance("TLS");
-        ctx.init(kmf.getKeyManagers(), null, null);
-        return ctx;
-    }
-
     private static ServerSocket bindHttpPort(int minPort, int maxPort) {
         for (int port = minPort; port <= maxPort; port++) {
             try {
@@ -175,28 +149,14 @@ public final class WebCastServer {
         return null;
     }
 
-    private static SSLServerSocket bindHttpsPort(SSLContext ctx, int minPort, int maxPort) {
-        for (int port = minPort; port <= maxPort; port++) {
-            try {
-                SSLServerSocket ss = (SSLServerSocket) ctx.getServerSocketFactory().createServerSocket();
-                ss.setReuseAddress(true);
-                ss.bind(new InetSocketAddress(port));
-                ss.setNeedClientAuth(false);
-                return ss;
-            } catch (IOException ignored) {
-            }
-        }
-        return null;
-    }
-
-    private void acceptLoop(ServerSocket server, boolean isTls) {
+    private void acceptLoop(ServerSocket server, CastTls tls) {
         while (running.get() && !server.isClosed()) {
             try {
                 final Socket client = server.accept();
                 client.setTcpNoDelay(true);
                 client.setSoTimeout(15000);
                 activeSockets.add(client);
-                Thread t = new Thread(() -> handleConnection(client, isTls), "WebCast-Conn");
+                Thread t = new Thread(() -> handleConnection(client, tls), "WebCast-Conn");
                 t.setDaemon(true);
                 t.start();
             } catch (IOException e) {
@@ -207,11 +167,8 @@ public final class WebCastServer {
         }
     }
 
-    private void handleConnection(Socket socket, boolean isTls) {
-        try {
-            if (isTls && socket instanceof SSLSocket) {
-                ((SSLSocket) socket).startHandshake();
-            }
+    private void handleConnection(Socket client, CastTls tls) {
+        try (Socket socket = tls == null ? client : tls.identity().wrap(client)) {
             BufferedInputStream in = new BufferedInputStream(socket.getInputStream(), 16384);
             OutputStream out = socket.getOutputStream();
 
@@ -261,8 +218,8 @@ public final class WebCastServer {
             routeHttp(method, path, body, out);
         } catch (Exception ignored) {
         } finally {
-            activeSockets.remove(socket);
-            closeQuietly(socket);
+            activeSockets.remove(client);
+            closeQuietly(client);
         }
     }
 

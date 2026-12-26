@@ -11,6 +11,12 @@ Ultra-lightweight, low-memory, low-power Android TV AirPlay receiver for Apple d
   - **OK / Enter** while mirroring: cycle display aspect mode (`智能满屏` / `完整画面` / `铺满全屏`)
   - **Back**: disconnect active session or exit
 
+## CastV2 compatibility
+
+AirCast TV advertises a video route marked `(仅视频)` for media senders that accept a self-signed receiver. Pixel's system Cast feature requires a trusted Google Cast device. Discovery and a successful TLS handshake alone do not provide screen mirroring.
+
+With AirCast TV open, run `python3 tests/cast_handshake.py <TV_IP> [PORT]` (requires OpenSSL) to check the TLS lifetime, DeviceAuth response fields, and heartbeat. This test does not verify Google device certification or screen streaming.
+
 ## Build
 
 ```bash
