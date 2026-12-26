@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AirCast TV</string>
-    <string name="status_starting">正在启动 AirPlay 接收服务…</string>
-    <string name="status_ready">等待苹果设备屏幕镜像连接</string>
-    <string name="status_error">AirPlay 服务启动失败 (%d)，请检查网络</string>
+    <string name="status_starting">正在启动 AirPlay &amp; Cast 接收服务…</string>
+    <string name="status_ready">等待 Apple AirPlay / Google Cast / 网页投屏连接</string>
+    <string name="status_error">投屏服务启动失败 (%d)，请检查网络</string>
     <string name="status_connected">正在投屏：%s</string>
-    <string name="guide_apple">iPhone / iPad / Mac 无需安装任何 App：\n1. 确保与电视连接同一 Wi-Fi / 局域网\n2. 打开“控制中心” → 点击“屏幕镜像”\n3. 选择设备名称「%1$s」即可投屏</string>
+    <string name="guide_multi">Apple 设备（iPhone / iPad / Mac 免装 App）：\n打开“控制中心” → 屏幕镜像 → 选择「%1$s」\n\nGoogle Cast / Chrome / Android 投屏：\n1. 支持 CastV2（VLC / 开源 Cast 发送端直接发现「%1$s」）\n2. 浏览器访问 %2$s 电脑屏幕镜像，或 %3$s 投送视频链接</string>
     <string name="hint_remote">待机按 [确认键] 修改名称  |  投屏按 [确认键] 切换满屏比例  |  按 [返回键] 断开</string>
     <string name="rename_title">修改电视投屏名称</string>
     <string name="rename_ok">保存</string>

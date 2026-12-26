@@ -52,6 +52,11 @@ public final class AirCastNative {
         nativeHandleVideoEos();
     }
 
+    public static boolean ensureCastCert(String p12Path, String derPath,
+                                         String commonName, String ipAddr, String password) {
+        return nativeEnsureCastCert(p12Path, derPath, commonName, ipAddr, password);
+    }
+
     // Invoked from JNI
     public void onClientConnected(String clientName) {
         if (listener != null) {
@@ -132,4 +137,11 @@ public final class AirCastNative {
     private static native void nativeDisconnectClient();
 
     private static native void nativeHandleVideoEos();
+
+    private static native boolean nativeEnsureCastCert(
+            String p12Path,
+            String derPath,
+            String commonName,
+            String ipAddr,
+            String password);
 }

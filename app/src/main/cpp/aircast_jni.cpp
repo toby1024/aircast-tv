@@ -6,8 +6,17 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
+
+#include <openssl/bn.h>
+#include <openssl/evp.h>
+#include <openssl/pkcs12.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "audio_decoder.h"
 #include "video_decoder.h"
@@ -640,4 +649,112 @@ Java_com_aircast_tv_AirCastNative_nativeHandleVideoEos(JNIEnv *env, jclass clazz
     if (g_state.raop) {
         raop_handle_eos(g_state.raop);
     }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_aircast_tv_AirCastNative_nativeEnsureCastCert(
+        JNIEnv *env,
+        jclass clazz,
+        jstring p12Path,
+        jstring derPath,
+        jstring commonName,
+        jstring ipAddr,
+        jstring password) {
+    (void) clazz;
+    if (!p12Path || !derPath || !commonName || !password) {
+        return JNI_FALSE;
+    }
+
+    const char *cP12 = env->GetStringUTFChars(p12Path, nullptr);
+    const char *cDer = env->GetStringUTFChars(derPath, nullptr);
+    const char *cCn = env->GetStringUTFChars(commonName, nullptr);
+    const char *cIp = ipAddr ? env->GetStringUTFChars(ipAddr, nullptr) : nullptr;
+    const char *cPass = env->GetStringUTFChars(password, nullptr);
+
+    bool ok = false;
+    EVP_PKEY *pkey = nullptr;
+    RSA *rsa = nullptr;
+    BIGNUM *bne = nullptr;
+    X509 *x509 = nullptr;
+    PKCS12 *p12 = nullptr;
+
+    do {
+        bne = BN_new();
+        if (!bne || !BN_set_word(bne, RSA_F4)) break;
+        rsa = RSA_new();
+        if (!rsa || !RSA_generate_key_ex(rsa, 2048, bne, nullptr)) break;
+        pkey = EVP_PKEY_new();
+        if (!pkey || !EVP_PKEY_assign_RSA(pkey, rsa)) break;
+        rsa = nullptr; // owned by pkey
+
+        x509 = X509_new();
+        if (!x509) break;
+        X509_set_version(x509, 2); // v3
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+        X509_gmtime_adj(X509_getm_notBefore(x509), -86400L);
+        X509_gmtime_adj(X509_getm_notAfter(x509), 3650L * 86400L);
+        X509_set_pubkey(x509, pkey);
+
+        X509_NAME *name = X509_get_subject_name(x509);
+        X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC,
+                reinterpret_cast<const unsigned char *>("AirCast TV"), -1, -1, 0);
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                reinterpret_cast<const unsigned char *>(cCn), -1, -1, 0);
+        X509_set_issuer_name(x509, name);
+
+        X509V3_CTX ctx;
+        X509V3_set_ctx_nodb(&ctx);
+        X509V3_set_ctx(&ctx, x509, x509, nullptr, nullptr, 0);
+
+        std::string san = "DNS:aircast.local";
+        if (cIp && cIp[0] != '\0' && std::strcmp(cIp, "0.0.0.0") != 0) {
+            san = std::string("IP:") + cIp + ",DNS:aircast.local";
+        }
+        X509_EXTENSION *ext = X509V3_EXT_conf_nid(nullptr, &ctx, NID_subject_alt_name,
+                const_cast<char *>(san.c_str()));
+        if (ext) {
+            X509_add_ext(x509, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+        X509_EXTENSION *bc = X509V3_EXT_conf_nid(nullptr, &ctx, NID_basic_constraints,
+                const_cast<char *>("CA:FALSE"));
+        if (bc) {
+            X509_add_ext(x509, bc, -1);
+            X509_EXTENSION_free(bc);
+        }
+
+        if (!X509_sign(x509, pkey, EVP_sha256())) break;
+
+        FILE *fDer = std::fopen(cDer, "wb");
+        if (!fDer) break;
+        int derOk = i2d_X509_fp(fDer, x509);
+        std::fclose(fDer);
+        if (!derOk) break;
+
+        p12 = PKCS12_create(const_cast<char *>(cPass), const_cast<char *>("aircast"),
+                pkey, x509, nullptr, 0, 0, 0, 0, 0);
+        if (!p12) break;
+
+        FILE *fP12 = std::fopen(cP12, "wb");
+        if (!fP12) break;
+        int p12Ok = i2d_PKCS12_fp(fP12, p12);
+        std::fclose(fP12);
+        if (!p12Ok) break;
+
+        ok = true;
+        LOGI("Generated self-signed Cast/WebCast TLS cert for %s (%s)", cCn, san.c_str());
+    } while (false);
+
+    if (p12) PKCS12_free(p12);
+    if (x509) X509_free(x509);
+    if (pkey) EVP_PKEY_free(pkey);
+    if (rsa) RSA_free(rsa);
+    if (bne) BN_free(bne);
+
+    env->ReleaseStringUTFChars(p12Path, cP12);
+    env->ReleaseStringUTFChars(derPath, cDer);
+    env->ReleaseStringUTFChars(commonName, cCn);
+    if (ipAddr && cIp) env->ReleaseStringUTFChars(ipAddr, cIp);
+    env->ReleaseStringUTFChars(password, cPass);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }

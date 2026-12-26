@@ -2,6 +2,12 @@ package com.aircast.tv;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.os.Bundle;
@@ -18,13 +24,26 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 public final class MainActivity extends Activity implements
-        SurfaceHolder.Callback, AirCastNative.Listener {
+        SurfaceHolder.Callback,
+        AirCastNative.Listener,
+        CastV2Server.CastListener,
+        WebCastServer.WebCastListener {
 
     private static final int MODE_AUTO = 0;
     private static final int MODE_FIT = 1;
     private static final int MODE_STRETCH = 2;
+
+    private static final int VIDEO_SOURCE_NONE = 0;
+    private static final int VIDEO_SOURCE_AIRPLAY = 1;
+    private static final int VIDEO_SOURCE_CAST = 2;
+    private static final int VIDEO_SOURCE_WEB = 3;
+
+    private static final String CERT_PASS = "aircasttv";
 
     private FrameLayout rootContainer;
     private SurfaceView mirrorSurface;
@@ -38,8 +57,11 @@ public final class MainActivity extends Activity implements
     private NetworkHelper networkHelper;
     private AudioPlayer audioPlayer;
     private AirCastNative airCast;
+    private CastV2Server castV2Server;
+    private WebCastServer webCastServer;
 
-    private boolean isMirroring = false;
+    private volatile boolean isMirroring = false;
+    private volatile boolean isWebMirroring = false;
     private int displayMode = MODE_AUTO;
     private int videoWidth = 1920;
     private int videoHeight = 1080;
@@ -47,6 +69,7 @@ public final class MainActivity extends Activity implements
     private final Object playerLock = new Object();
     private MediaPlayer mediaPlayer;
     private boolean isVideoPlaying = false;
+    private int activeVideoSource = VIDEO_SOURCE_NONE;
     private boolean videoPrepared = false;
     private boolean videoSurfaceReady = false;
     private String pendingVideoUrl;
@@ -54,8 +77,15 @@ public final class MainActivity extends Activity implements
     private int castVideoWidth = 1920;
     private int castVideoHeight = 1080;
 
+    private final Paint webDrawPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+
     private int boundPort = -1;
+    private int castPort = -1;
+    private int webHttpPort = -1;
+    private int webHttpsPort = -1;
     private String currentIp = "0.0.0.0";
+    private String currentName = "AirCast TV";
+    private volatile int startGeneration = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -86,31 +116,36 @@ public final class MainActivity extends Activity implements
         networkHelper = new NetworkHelper(this);
         audioPlayer = new AudioPlayer();
         airCast = new AirCastNative(this, audioPlayer);
+        castV2Server = new CastV2Server(this, this);
+        webCastServer = new WebCastServer(this);
     }
 
     @Override
     protected void onStart() {
         super.onStart();
-        startAirPlayServer();
+        startAllServers();
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        stopAirPlayServer();
+        stopAllServers();
     }
 
-    private void startAirPlayServer() {
-        String name = networkHelper.getReceiverName();
-        byte[] macBytes = networkHelper.getOrCreateMacBytes();
-        String macColon = NetworkHelper.formatMacColon(macBytes);
-        NetworkHelper.Ipv4Info ipInfo = NetworkHelper.getActiveLanIpv4();
+    private void startAllServers() {
+        final int gen = ++startGeneration;
+        final String name = networkHelper.getReceiverName();
+        final byte[] macBytes = networkHelper.getOrCreateMacBytes();
+        final String macColon = NetworkHelper.formatMacColon(macBytes);
+        final String macHex = formatMacHex(macBytes);
+        final NetworkHelper.Ipv4Info ipInfo = NetworkHelper.getActiveLanIpv4();
+        currentName = name;
         currentIp = ipInfo.dotted;
 
         tvReceiverName.setText(name);
         tvStatus.setText(R.string.status_starting);
         tvNetworkInfo.setText("IP: " + currentIp);
-        tvGuide.setText(getString(R.string.guide_apple, name));
+        updateStandbyGuide();
 
         networkHelper.acquireMulticastLock(this);
 
@@ -121,7 +156,6 @@ public final class MainActivity extends Activity implements
 
         if (port > 0) {
             tvStatus.setText(R.string.status_ready);
-            tvNetworkInfo.setText("IP: " + currentIp + "   |   Port: " + port);
             Surface surface = mirrorSurface.getHolder().getSurface();
             if (surface != null && surface.isValid()) {
                 airCast.setSurface(surface);
@@ -129,23 +163,106 @@ public final class MainActivity extends Activity implements
         } else {
             tvStatus.setText(getString(R.string.status_error, port));
         }
+        updateStandbyNetworkInfo();
+
+        // Start CastV2 + WebCast on a background thread so RSA cert gen never blocks UI
+        Thread t = new Thread(() -> {
+            File p12File = new File(getFilesDir(), "cast_cert.p12");
+            File derFile = new File(getFilesDir(), "cast_cert.der");
+            File ipStamp = new File(getFilesDir(), "cast_cert_ip.txt");
+
+            boolean needGen = !p12File.exists() || !derFile.exists() || !ipMatches(ipStamp, currentIp);
+            if (needGen) {
+                boolean ok = AirCastNative.ensureCastCert(
+                        p12File.getAbsolutePath(),
+                        derFile.getAbsolutePath(),
+                        name,
+                        currentIp,
+                        CERT_PASS);
+                if (ok) {
+                    writeTextFile(ipStamp, currentIp);
+                }
+            }
+            if (gen != startGeneration) {
+                return;
+            }
+            int cPort = (p12File.exists() && derFile.exists())
+                    ? castV2Server.start(name, macHex, p12File, derFile, CERT_PASS)
+                    : -1;
+            webCastServer.start(name, currentIp, p12File.exists() ? p12File : null, CERT_PASS);
+            if (gen != startGeneration) {
+                castV2Server.stop();
+                webCastServer.stop();
+                return;
+            }
+            castPort = cPort;
+            webHttpPort = webCastServer.getHttpPort();
+            webHttpsPort = webCastServer.getHttpsPort();
+
+            runOnUiThread(() -> {
+                if (gen != startGeneration) {
+                    return;
+                }
+                if (boundPort <= 0 && (castPort > 0 || webHttpPort > 0)) {
+                    tvStatus.setText(R.string.status_ready);
+                }
+                updateStandbyNetworkInfo();
+                updateStandbyGuide();
+            });
+        }, "CastWeb-Starter");
+        t.setDaemon(true);
+        t.start();
     }
 
-    private void stopAirPlayServer() {
+    private void stopAllServers() {
+        startGeneration++;
         releaseMediaPlayerLocked();
+        castV2Server.stop();
+        webCastServer.stop();
         airCast.setSurface(null);
         airCast.stop();
         networkHelper.releaseMulticastLock();
         setKeepScreenOn(false);
         isMirroring = false;
+        isWebMirroring = false;
+        castPort = -1;
+        webHttpPort = -1;
+        webHttpsPort = -1;
         mirrorSurface.setVisibility(View.INVISIBLE);
         videoSurface.setVisibility(View.GONE);
         standbyOverlay.setVisibility(View.VISIBLE);
     }
 
+    private void updateStandbyNetworkInfo() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("IP: ").append(currentIp);
+        if (boundPort > 0) {
+            sb.append("   |   AirPlay: ").append(boundPort);
+        }
+        if (castPort > 0) {
+            sb.append("   |   CastV2: ").append(castPort);
+        }
+        if (webHttpPort > 0) {
+            sb.append("   |   Web: ").append(webHttpPort);
+        }
+        tvNetworkInfo.setText(sb.toString());
+    }
+
+    private void updateStandbyGuide() {
+        String httpsUrl = webHttpsPort > 0
+                ? ("https://" + currentIp + ":" + webHttpsPort)
+                : ("https://" + currentIp + ":8443");
+        String httpUrl = webHttpPort > 0
+                ? ("http://" + currentIp + ":" + webHttpPort)
+                : ("http://" + currentIp + ":8088");
+        tvGuide.setText(getString(R.string.guide_multi, currentName, httpsUrl, httpUrl));
+    }
+
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
-        airCast.setSurface(holder.getSurface());
+        if (!isWebMirroring) {
+            airCast.setSurface(holder.getSurface());
+        }
     }
 
     @Override
@@ -157,12 +274,24 @@ public final class MainActivity extends Activity implements
         airCast.setSurface(null);
     }
 
+    // -------------------------------------------------------------------------
+    // AirPlay callbacks
+    // -------------------------------------------------------------------------
+
     @Override
     public void onClientConnected(final String clientName) {
         runOnUiThread(() -> {
+            if (isWebMirroring) {
+                webCastServer.disconnectMirrorClients();
+                isWebMirroring = false;
+            }
             releaseMediaPlayerLocked();
             videoSurface.setVisibility(View.GONE);
             isMirroring = true;
+            Surface s = mirrorSurface.getHolder().getSurface();
+            if (s != null && s.isValid()) {
+                airCast.setSurface(s);
+            }
             setKeepScreenOn(true);
             standbyOverlay.setVisibility(View.GONE);
             mirrorSurface.setVisibility(View.VISIBLE);
@@ -175,11 +304,13 @@ public final class MainActivity extends Activity implements
     public void onClientDisconnected() {
         runOnUiThread(() -> {
             isMirroring = false;
-            mirrorSurface.setVisibility(View.INVISIBLE);
-            if (!isVideoActive()) {
+            if (!isWebMirroring) {
+                mirrorSurface.setVisibility(View.INVISIBLE);
+            }
+            if (!isVideoActive() && !isWebMirroring) {
                 setKeepScreenOn(false);
                 standbyOverlay.setVisibility(View.VISIBLE);
-                if (boundPort > 0) {
+                if (boundPort > 0 || castPort > 0) {
                     tvStatus.setText(R.string.status_ready);
                 }
             }
@@ -199,10 +330,193 @@ public final class MainActivity extends Activity implements
 
     @Override
     public void onVideoPlay(final String url, final float startPositionSec) {
+        startUnifiedVideo(url, startPositionSec, VIDEO_SOURCE_AIRPLAY);
+    }
+
+    @Override
+    public void onVideoScrub(final float positionSec) {
+        seekUnifiedVideo(positionSec);
+    }
+
+    @Override
+    public void onVideoRate(final float rate) {
+        if (rate <= 0.01f) {
+            pauseUnifiedVideo();
+        } else {
+            resumeUnifiedVideo();
+        }
+    }
+
+    @Override
+    public void onVideoStop() {
+        runOnUiThread(() -> stopVideoPlayback(false));
+    }
+
+    @Override
+    public void onQueryPlaybackInfo(double[] outInfo) {
+        queryUnifiedVideoStatus(outInfo);
+    }
+
+    // -------------------------------------------------------------------------
+    // CastV2 callbacks
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void onCastMediaLoad(String url, float startPosSec, String title) {
+        startUnifiedVideo(url, startPosSec, VIDEO_SOURCE_CAST);
+    }
+
+    @Override
+    public void onCastMediaPlay() {
+        resumeUnifiedVideo();
+    }
+
+    @Override
+    public void onCastMediaPause() {
+        pauseUnifiedVideo();
+    }
+
+    @Override
+    public void onCastMediaSeek(float posSec) {
+        seekUnifiedVideo(posSec);
+    }
+
+    @Override
+    public void onCastMediaStop() {
+        runOnUiThread(() -> stopVideoPlayback(false));
+    }
+
+    @Override
+    public void onCastQueryStatus(double[] outInfo) {
+        queryUnifiedVideoStatus(outInfo);
+    }
+
+    // -------------------------------------------------------------------------
+    // WebCast callbacks
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void onWebMediaLoad(String url, float startSec) {
+        startUnifiedVideo(url, startSec, VIDEO_SOURCE_WEB);
+    }
+
+    @Override
+    public void onWebMediaPlay() {
+        resumeUnifiedVideo();
+    }
+
+    @Override
+    public void onWebMediaPause() {
+        pauseUnifiedVideo();
+    }
+
+    @Override
+    public void onWebMediaSeek(float posSec) {
+        seekUnifiedVideo(posSec);
+    }
+
+    @Override
+    public void onWebMediaStop() {
+        runOnUiThread(() -> stopVideoPlayback(false));
+    }
+
+    @Override
+    public void onWebQueryStatus(double[] outInfo) {
+        queryUnifiedVideoStatus(outInfo);
+    }
+
+    @Override
+    public void onWebMirrorConnected(final String clientName) {
         runOnUiThread(() -> {
+            if (isMirroring) {
+                airCast.disconnectClient();
+                isMirroring = false;
+            }
+            // Detach MediaCodec native window before Canvas draws on mirrorSurface
+            airCast.setSurface(null);
+            releaseMediaPlayerLocked();
+            videoSurface.setVisibility(View.GONE);
+            isWebMirroring = true;
+            setKeepScreenOn(true);
+            standbyOverlay.setVisibility(View.GONE);
+            mirrorSurface.setVisibility(View.VISIBLE);
+            tvStatus.setText(getString(R.string.status_connected, clientName));
+            updateMirrorAspectRatio();
+        });
+    }
+
+    @Override
+    public void onWebMirrorFrame(byte[] jpegBytes) {
+        if (!isWebMirroring || jpegBytes == null || jpegBytes.length == 0) {
+            return;
+        }
+        Bitmap bmp = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.length);
+        if (bmp == null) {
+            return;
+        }
+        try {
+            final int bw = bmp.getWidth();
+            final int bh = bmp.getHeight();
+            if (bw > 0 && bh > 0 && (bw != videoWidth || bh != videoHeight)) {
+                videoWidth = bw;
+                videoHeight = bh;
+                runOnUiThread(this::updateMirrorAspectRatio);
+            }
+            SurfaceHolder holder = mirrorSurface.getHolder();
+            if (holder == null) {
+                return;
+            }
+            Canvas canvas = holder.lockCanvas();
+            if (canvas != null) {
+                try {
+                    canvas.drawColor(Color.BLACK);
+                    Rect dst = new Rect(0, 0, canvas.getWidth(), canvas.getHeight());
+                    canvas.drawBitmap(bmp, null, dst, webDrawPaint);
+                } finally {
+                    holder.unlockCanvasAndPost(canvas);
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            bmp.recycle();
+        }
+    }
+
+    @Override
+    public void onWebMirrorDisconnected() {
+        runOnUiThread(() -> {
+            isWebMirroring = false;
+            Surface s = mirrorSurface.getHolder().getSurface();
+            if (s != null && s.isValid()) {
+                airCast.setSurface(s);
+            }
+            if (!isMirroring) {
+                mirrorSurface.setVisibility(View.INVISIBLE);
+            }
+            if (!isVideoActive() && !isMirroring) {
+                setKeepScreenOn(false);
+                standbyOverlay.setVisibility(View.VISIBLE);
+                if (boundPort > 0 || castPort > 0) {
+                    tvStatus.setText(R.string.status_ready);
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Unified Video Playback (AirPlay / CastV2 / WebCast)
+    // -------------------------------------------------------------------------
+
+    private void startUnifiedVideo(final String url, final float startPositionSec, final int source) {
+        runOnUiThread(() -> {
+            if (isWebMirroring) {
+                webCastServer.disconnectMirrorClients();
+                isWebMirroring = false;
+            }
             synchronized (playerLock) {
                 releaseMediaPlayerLocked();
                 isVideoPlaying = true;
+                activeVideoSource = source;
                 videoPrepared = false;
                 pendingVideoUrl = url;
                 pendingVideoStartSec = startPositionSec;
@@ -221,8 +535,7 @@ public final class MainActivity extends Activity implements
         });
     }
 
-    @Override
-    public void onVideoScrub(final float positionSec) {
+    private void seekUnifiedVideo(final float positionSec) {
         runOnUiThread(() -> {
             synchronized (playerLock) {
                 if (mediaPlayer != null && videoPrepared) {
@@ -235,20 +548,13 @@ public final class MainActivity extends Activity implements
         });
     }
 
-    @Override
-    public void onVideoRate(final float rate) {
+    private void pauseUnifiedVideo() {
         runOnUiThread(() -> {
             synchronized (playerLock) {
                 if (mediaPlayer != null && videoPrepared) {
                     try {
-                        if (rate <= 0.01f) {
-                            if (mediaPlayer.isPlaying()) {
-                                mediaPlayer.pause();
-                            }
-                        } else {
-                            if (!mediaPlayer.isPlaying()) {
-                                mediaPlayer.start();
-                            }
+                        if (mediaPlayer.isPlaying()) {
+                            mediaPlayer.pause();
                         }
                     } catch (IllegalStateException ignored) {
                     }
@@ -257,13 +563,22 @@ public final class MainActivity extends Activity implements
         });
     }
 
-    @Override
-    public void onVideoStop() {
-        runOnUiThread(() -> stopVideoPlayback(false));
+    private void resumeUnifiedVideo() {
+        runOnUiThread(() -> {
+            synchronized (playerLock) {
+                if (mediaPlayer != null && videoPrepared) {
+                    try {
+                        if (!mediaPlayer.isPlaying()) {
+                            mediaPlayer.start();
+                        }
+                    } catch (IllegalStateException ignored) {
+                    }
+                }
+            }
+        });
     }
 
-    @Override
-    public void onQueryPlaybackInfo(double[] outInfo) {
+    private void queryUnifiedVideoStatus(double[] outInfo) {
         if (outInfo == null || outInfo.length < 3) {
             return;
         }
@@ -367,27 +682,34 @@ public final class MainActivity extends Activity implements
     }
 
     private void stopVideoPlayback(boolean notifyEos) {
+        int prevSource;
+        synchronized (playerLock) {
+            prevSource = activeVideoSource;
+        }
         releaseMediaPlayerLocked();
         videoSurface.setVisibility(View.GONE);
-        if (isMirroring) {
+        if (isMirroring || isWebMirroring) {
             mirrorSurface.setVisibility(View.VISIBLE);
             setKeepScreenOn(true);
         } else {
             mirrorSurface.setVisibility(View.INVISIBLE);
             standbyOverlay.setVisibility(View.VISIBLE);
             setKeepScreenOn(false);
-            if (boundPort > 0) {
+            if (boundPort > 0 || castPort > 0) {
                 tvStatus.setText(R.string.status_ready);
             }
         }
-        if (notifyEos) {
+        if (notifyEos && prevSource == VIDEO_SOURCE_AIRPLAY) {
             airCast.handleVideoEos();
+        } else if (prevSource == VIDEO_SOURCE_CAST) {
+            castV2Server.notifyMediaStoppedFromTv();
         }
     }
 
     private void releaseMediaPlayerLocked() {
         synchronized (playerLock) {
             isVideoPlaying = false;
+            activeVideoSource = VIDEO_SOURCE_NONE;
             videoPrepared = false;
             pendingVideoUrl = null;
             if (mediaPlayer != null) {
@@ -425,8 +747,6 @@ public final class MainActivity extends Activity implements
         } else if (displayMode == MODE_AUTO
                 && videoWidth > videoHeight
                 && videoAspect > containerAspect + 0.15f) {
-            // Ultra-wide phone landscape (e.g. 19.5:9): scale proportionally to full height
-            // so 16:9 content inside fills the 16:9 TV without 4-sided black bars or distortion.
             targetH = containerH;
             targetW = Math.round(containerH * videoAspect);
         } else if (videoAspect > containerAspect) {
@@ -470,7 +790,7 @@ public final class MainActivity extends Activity implements
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
-            if (isMirroring && !isVideoActive()) {
+            if ((isMirroring || isWebMirroring) && !isVideoActive()) {
                 displayMode = (displayMode + 1) % 3;
                 updateMirrorAspectRatio();
                 int labelRes = displayMode == MODE_AUTO ? R.string.mode_auto
@@ -478,13 +798,17 @@ public final class MainActivity extends Activity implements
                 Toast.makeText(this, labelRes, Toast.LENGTH_SHORT).show();
                 return true;
             }
-            if (!isMirroring && !isVideoActive()) {
+            if (!isMirroring && !isWebMirroring && !isVideoActive()) {
                 showRenameDialog();
                 return true;
             }
         } else if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (isVideoActive()) {
                 stopVideoPlayback(true);
+                return true;
+            }
+            if (isWebMirroring) {
+                webCastServer.disconnectMirrorClients();
                 return true;
             }
             if (isMirroring) {
@@ -507,12 +831,41 @@ public final class MainActivity extends Activity implements
                     String newName = input.getText().toString().trim();
                     if (!newName.isEmpty()) {
                         networkHelper.setReceiverName(newName);
-                        stopAirPlayServer();
-                        startAirPlayServer();
+                        stopAllServers();
+                        startAllServers();
                     }
                 })
                 .setNegativeButton(R.string.rename_cancel, null)
                 .show();
+    }
+
+    private static String formatMacHex(byte[] mac) {
+        StringBuilder sb = new StringBuilder(12);
+        for (byte b : mac) {
+            sb.append(String.format(Locale.ROOT, "%02X", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static boolean ipMatches(File stampFile, String expectedIp) {
+        if (!stampFile.exists()) {
+            return false;
+        }
+        try (java.io.FileInputStream fis = new java.io.FileInputStream(stampFile)) {
+            byte[] buf = new byte[64];
+            int n = fis.read(buf);
+            if (n <= 0) return false;
+            return expectedIp.equals(new String(buf, 0, n, StandardCharsets.UTF_8).trim());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void writeTextFile(File file, String text) {
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(text.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+        }
     }
 
     private final class VideoSurfaceCallback implements SurfaceHolder.Callback {
